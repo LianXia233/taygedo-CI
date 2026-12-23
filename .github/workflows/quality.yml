@@ -75,7 +75,11 @@ jobs:
 
       - uses: actions/setup-node@v7
         with:
-          node-version: '20'
+          node-version: '24'
+
+      - name: LuCI frontend syntax check
+        run: |
+          node --check openwrt/luci-app-taygedo/htdocs/luci-static/resources/view/taygedo/status.js
 
       - name: End-to-end protocol test
         run: |
@@ -156,6 +160,21 @@ jobs:
             http://127.0.0.1:18788/api/accounts)"
           echo "内部通道 /api/accounts -> $code"
           [ "$code" = "200" ]
+
+          code="$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:18788/api/status)"
+          echo "无 LuCI 会话 /api/status -> $code"
+          [ "$code" = "401" ]
+
+          st="$(curl -fsS -H 'X-TGD-Luci-Session: 0123456789abcdef0123456789abcdef' \
+            http://127.0.0.1:18788/api/status)"
+          echo "内部通道 /api/status -> $st"
+          echo "$st" | grep -q '"running":false'
+          echo "$st" | grep -q '"clock_ok":true'
+
+          lg="$(curl -fsS -H 'X-TGD-Luci-Session: 0123456789abcdef0123456789abcdef' \
+            'http://127.0.0.1:18788/api/logs?limit=2000')"
+          echo "$lg" | grep -q '"capacity":2000'
+          echo "$lg" | grep -q '"latest_seq":'
 
           kill $SRV_PID 2>/dev/null || true
           wait $SRV_PID 2>/dev/null || true

@@ -43,6 +43,20 @@ pub fn valid_hhmm(t: &str) -> bool {
     )
 }
 
+/// 判定 unix 时间戳是否对应合理日期（>= 2025-01-01 UTC）。
+///
+/// OpenWrt 无 RTC 电池的设备上电时内核时钟常回到 1970-01-01，NTP 校时前若直接
+/// 按本地时钟触发补签，会把 `today` 记成 1970-01-01，甚至因 TLS 证书尚未生效而
+/// 白白消耗失败重试次数。低于 2025 年的时钟一律视为「尚未完成校时」。
+pub fn clock_timestamp_plausible(ts: i64) -> bool {
+    ts >= 1_735_689_600 // 2025-01-01T00:00:00Z
+}
+
+/// 当前系统时钟是否已完成有效校时。
+pub fn clock_plausible() -> bool {
+    clock_timestamp_plausible(Utc::now().timestamp())
+}
+
 /// 将 "H:M" / "HH:MM" 归一化为零填充的 "HH:MM"；非法或空返回 None。
 /// 归一化后可用字符串字典序直接比较时间先后。
 pub fn normalize_hhmm(s: &str) -> Option<String> {
@@ -57,4 +71,25 @@ pub fn normalize_hhmm(s: &str) -> Option<String> {
         return None;
     }
     Some(format!("{:02}:{:02}", h, m))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clock_plausibility_rejects_epoch_and_1970_boot() {
+        assert!(!clock_timestamp_plausible(0));
+        assert!(!clock_timestamp_plausible(1_704_067_199)); // 2023-12-31
+        assert!(clock_timestamp_plausible(1_735_689_600)); // 2025-01-01
+        assert!(clock_timestamp_plausible(1_800_000_000)); // 2027-01-15
+    }
+
+    #[test]
+    fn hhmm_normalization_still_strict() {
+        assert_eq!(normalize_hhmm("6:10").as_deref(), Some("06:10"));
+        assert!(normalize_hhmm("24:00").is_none());
+        assert!(valid_hhmm("06:10"));
+        assert!(!valid_hhmm("6:10"));
+    }
 }

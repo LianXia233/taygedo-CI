@@ -12,6 +12,28 @@
 
 ## [Unreleased]
 
+## [0.8.2] - 2026-12-23
+
+### 定时签到与补签可靠性重构
+- **以落盘状态为准的幂等调度**：移除内存 `fired_on`（触发即标记当天不再重试），改为以 `state.json` 的 `signed_today` 为真值；仅 `status == "success"` 记为已签，新增 `partial`（部分成功）状态并纳入后续补签。
+- **时钟与网络门禁**：新增 `time::clock_plausible()`（>= 2025-01-01 UTC）避免无 RTC 电池路由器开机 1970 时钟误触发；触发前调用 `Api::network_ready()`（DNS + TCP 443 探测），断网/未校时只等待不消耗尝试次数，网络恢复后 5 秒心跳内自动补签。
+- **指数退避与持久化进度**：`max_retries`（默认 5，可配 0-20）真正接入执行逻辑；按 5m/10m/20m/30m/60m 退避，进度原子写入 `data_dir/scheduler-state.json`；修改签到时间或 `max_retries` 会重置对应重试进度并通过 `tokio::sync::Notify` 立即唤醒调度器。
+- **HTTP 韧性**：`reqwest::Client` 配置连接超时 8s、总超时 20s、连接池与 TCP keepalive；对网络超时/连接错误及 408/425/429/5xx 自动重试最多 2 次（带随机抖动退避），4xx 业务错误不重试。
+- **账号级超时与凭据防回写**：单账号签到套 240s 超时；会话刷新/重建后的最新 token 通过回调实时捕获，即便超时或出错也合并回 `accounts`，避免运行中新 token 被旧配置覆盖丢失。
+- **结果判定修正**：奖励天数/奖励列表等辅助元数据查询失败不再推翻已成功的签到；只有全部成功才算 `success`。
+
+### LuCI 手动签到异步化
+- 后端 `signin` 支持 `background: true`（`try_lock_owned` 原子防重入，先置 `running=true` 再 spawn，立即返回 `{started, running}`）；新增 `GET /api/status` 返回 `running`、`last_result`、时钟/网络状态及账号重试进度。
+- ucode 桥接手动签到固定走后台模式并新增 `status` 方法（ACL read 同步放开），绕开 ucode/curl 15 秒超时造成的“假失败、后端还在跑”问题；前端手动签到后轮询 `/api/status` 展示真实结果，卡片展示“待重试 Nm / 重试用尽”状态，设置弹窗支持配置 `max_retries`。
+
+### 日志细分与内存环形缓存
+- 后端改为容量 **2000** 的 `VecDeque` 内存环形缓存（`LogRing`，O(1) 淘汰），每条日志带单调递增 `seq`、`category`（`scheduler` / `signin` / `task` / `session` / `network` / `system`）、`level`（`info` / `warn` / `error`）及结构化 `account_id` / `account_name`。
+- 剥离消息内冗长的 `"账号 名字（hexID）："` 前缀，把失败/异常类消息自动升级为 `warn`，不再把多行 `summary` 全文重复刷屏到日志。
+- `/api/logs` 返回 `{logs, latest_seq, buffered, capacity}`，默认 limit 1000、上限 2000；LuCI 前端打开即可回溯全部缓存日志，支持账号精确筛选 + 分类筛选 + 级别筛选、彩色分类/级别/账号标签排版，且仅当滚动条贴底时才自动跟随滚动。
+
+### CI
+- `quality.yml` 的 `actions/setup-node` `node-version` 由 `20` 升至 `24`，新增 LuCI `status.js` 的 `node --check` 与 OpenWrt 冒烟 `/api/status`、环形缓存 `/api/logs` 断言；actions 保持 Node24 原生版本。
+
 ### CI · GitHub Actions 全量升级至 Node 24 运行时 (2026-11-12)
 
 - `.github/workflows/build.yml`：`rustsec/audit-check` 上游最新正式版 `v2.0.0` 仍声明

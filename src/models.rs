@@ -62,6 +62,7 @@ pub struct Config {
     pub cloud_duration: bool,
     #[serde(default = "default_share")]
     pub share_platform: String,
+    /// 定时任务失败后额外补签次数（0-20，默认 5），不含首次执行。
     #[serde(default = "default_retries")]
     pub max_retries: u32,
     /// WebUI 登录用户名（默认 admin）。仅独立部署使用；OpenWrt 上为占位值。
@@ -121,7 +122,7 @@ fn default_share() -> String {
     "qq".into()
 }
 fn default_retries() -> u32 {
-    3
+    5
 }
 
 impl Default for Config {
@@ -133,7 +134,7 @@ impl Default for Config {
             coin_tasks: true,
             cloud_duration: true,
             share_platform: default_share(),
-            max_retries: 3,
+            max_retries: default_retries(),
             web_username: None,
             web_password_hash: None,
             web_password_salt: None,
@@ -300,7 +301,14 @@ pub struct RunResult {
 /// 运行日志条目。
 #[derive(Debug, Clone, Serialize)]
 pub struct LogEntry {
+    /// 单调递增序号（进程内唯一，前端据此判断缓存是否新增/回绕）。
+    pub seq: u64,
     pub ts: String,
-    pub level: String,
+    pub level: String,    // info | warn | error
+    pub category: String, // scheduler | signin | task | session | network | system
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account_name: Option<String>,
     pub message: String,
 }

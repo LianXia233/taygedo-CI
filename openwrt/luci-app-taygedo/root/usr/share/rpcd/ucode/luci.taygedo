@@ -224,7 +224,7 @@ const methods = {
 			return call(request, {
 				method: 'POST',
 				path: function(a) { return valid_id(a.id) ? '/api/accounts/' + a.id + '/signin' : null; },
-				body: function() { return { force: true }; }
+				body: function() { return { force: true, background: true }; }
 			});
 		}
 	},
@@ -240,14 +240,24 @@ const methods = {
 		}
 	},
 
+	status: {
+		args: { sid: 'string' },
+		call: function(request) {
+			return call(request, {
+				method: 'GET',
+				path: function() { return '/api/status'; }
+			});
+		}
+	},
+
 	logs: {
 		args: { sid: 'string', limit: 'string' },
 		call: function(request) {
-			let limit = request.args != null ? +request.args.limit : 200;
+			let limit = request.args != null ? +request.args.limit : 1000;
 			if (!(limit > 0))
-				limit = 200;
-			if (limit > 500)
-				limit = 500;
+				limit = 1000;
+			if (limit > 2000)
+				limit = 2000;
 			return call(request, {
 				method: 'GET',
 				path: function() { return '/api/logs?limit=' + limit; }

@@ -94,6 +94,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/password", post(change_password))
         .route("/api/logout", post(logout_api))
         .route("/api/logs", get(get_logs))
+        .route("/api/status", get(run_status))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             auth_middleware,
@@ -136,6 +137,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/send-code", post(send_code))
         .route("/api/config", get(get_config).post(update_config))
         .route("/api/logs", get(get_logs))
+        .route("/api/status", get(run_status))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             auth_middleware,
@@ -171,6 +173,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/send-code", post(send_code))
         .route("/api/config", get(get_config).post(update_config))
         .route("/api/logs", get(get_logs))
+        .route("/api/status", get(run_status))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             auth_middleware,
@@ -969,6 +972,8 @@ struct SendCodeReq {
 struct SigninReq {
     #[serde(default)]
     force: Option<bool>,
+    #[serde(default)]
+    background: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -980,6 +985,7 @@ struct ScheduleReq {
 struct ConfigReq {
     default_schedule: Option<String>,
     coin_tasks: Option<bool>,
+    max_retries: Option<u32>,
     cloud_duration: Option<bool>,
     share_platform: Option<String>,
     /// 加密策略（受保护接口，仅已认证主体可改）。
@@ -995,7 +1001,6 @@ struct LogsQuery {
     #[serde(default)]
     limit: Option<usize>,
 }
-
 // ---- handlers ----
 
 /// WebUI 登录：校验口令并签发 token（仅 `webui` 形态）。
@@ -1236,8 +1241,59 @@ async fn signin(
     Json(req): Json<SigninReq>,
 ) -> Json<serde_json::Value> {
     let force = req.force.unwrap_or(true);
+    if req.background.unwrap_or(false) {
+        let started = service::spawn_background_signin(&state, force, &[id]);
+        return Json(serde_json::json!({
+            "ok": true,
+            "started": started,
+            "running": true,
+            "message": if started { "签到任务已启动" } else { "已有签到任务正在执行，请稍候" },
+        }));
+    }
     let result = service::run_signin(&state, force, Some(&[id][..])).await;
     Json(serde_json::to_value(&result).unwrap())
+}
+
+/// 签到运行状态与定时重试进度（LuCI 手动签到异步轮询与调度状态展示用）。
+async fn run_status(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
+    let (running, trigger, current_ids, last_result) = {
+        let info = state.run_info.lock().unwrap();
+        (
+            info.running,
+            info.trigger.clone(),
+            info.current_ids.clone(),
+            info.last_result.clone(),
+        )
+    };
+    let (clock_ok, network_ok) = crate::scheduler::health_snapshot(&state);
+    let progress = crate::scheduler::progress_snapshot(&state);
+    let config = state.config.read().await;
+    let max_attempts = crate::scheduler::max_daily_attempts(config.max_retries);
+    let progress_json: serde_json::Map<String, serde_json::Value> = progress
+        .into_iter()
+        .map(|(id, p)| {
+            (
+                id,
+                serde_json::json!({
+                    "attempts": p.attempts,
+                    "max_attempts": max_attempts,
+                    "next_retry_unix": p.next_retry_unix,
+                }),
+            )
+        })
+        .collect();
+    Json(serde_json::json!({
+        "ok": true,
+        "running": running,
+        "trigger": trigger,
+        "current_ids": current_ids,
+        "last_result": last_result,
+        "clock_ok": clock_ok,
+        "network_ok": network_ok,
+        "server_time": crate::time::shanghai_datetime(),
+        "max_retries": config.max_retries,
+        "progress": progress_json,
+    }))
 }
 
 async fn set_schedule(
@@ -1260,6 +1316,7 @@ async fn get_config(State(state): State<Arc<AppState>>) -> Json<serde_json::Valu
         "coin_tasks": config.coin_tasks,
         "cloud_duration": config.cloud_duration,
         "share_platform": config.share_platform,
+        "max_retries": config.max_retries,
         "crypto_policy": config.crypto_policy,
         "lan_cidrs": config.lan_cidrs,
         "lan_no_auth": config.lan_no_auth,
@@ -1293,16 +1350,29 @@ async fn update_config(
         }
         new_cidrs = Some(c.trim().to_string());
     }
+    if req.max_retries.is_some_and(|v| v > 20) {
+        return Err(err("max_retries 取值范围为 0-20（表示额外重试次数）"));
+    }
 
     let policy_changed;
     let mut cidrs_to_apply: Option<String> = None;
+    let mut schedule_policy_changed = false;
     {
         let mut config = state.config.write().await;
         if let Some(t) = req.default_schedule {
             if !crate::time::valid_hhmm(&t) {
                 return Err(err("default_schedule 格式应为 HH:MM"));
             }
-            config.default_schedule = t;
+            if config.default_schedule != t {
+                config.default_schedule = t;
+                schedule_policy_changed = true;
+            }
+        }
+        if let Some(v) = req.max_retries {
+            if config.max_retries != v {
+                config.max_retries = v;
+                schedule_policy_changed = true;
+            }
         }
         if let Some(v) = req.coin_tasks {
             config.coin_tasks = v;
@@ -1331,6 +1401,12 @@ async fn update_config(
             cidrs_to_apply = Some(config.lan_cidrs.clone());
         }
         state.store.save_config(&config).map_err(|e| err(&e))?;
+    }
+
+    if schedule_policy_changed {
+        crate::scheduler::reset_progress_for_change(&state, None);
+    } else {
+        state.scheduler_notify.notify_one();
     }
 
     // 配置已落盘后再热更新运行时匹配器（在锁外做，避免持写锁构造解析器）
@@ -1364,9 +1440,17 @@ async fn get_logs(
     State(state): State<Arc<AppState>>,
     Query(q): Query<LogsQuery>,
 ) -> Json<serde_json::Value> {
-    let limit = q.limit.unwrap_or(200).min(500);
-    let logs = state.recent_logs(limit);
-    Json(serde_json::json!({ "logs": logs }))
+    let limit = q
+        .limit
+        .unwrap_or(1000)
+        .min(crate::service::LOG_RING_CAPACITY);
+    let batch = state.log_snapshot(limit);
+    Json(serde_json::json!({
+        "logs": batch.logs,
+        "latest_seq": batch.latest_seq,
+        "buffered": batch.buffered,
+        "capacity": crate::service::LOG_RING_CAPACITY,
+    }))
 }
 
 // ---- helpers ----

@@ -64,6 +64,7 @@ pub async fn run_account(
     credential_key: Option<&str>,
     opts: &RunOptions,
     log: &mut (dyn FnMut(String) + Send),
+    session_cb: &mut (dyn FnMut(&Account) + Send),
 ) -> Result<(Account, AccountResult), ApiError> {
     // 修复：原逻辑「本地已有 accessToken 就直接使用」，而 accessToken 会过期。
     // 过期后网关层（istio-envoy）对部分端点直接返回 HTTP 401（空响应体），
@@ -85,6 +86,10 @@ pub async fn run_account(
             }
         };
 
+    // 刷新/重建会话后立即回调：即便后续流程超时中断，轮换后的 token 也已持久化，
+    // 不会因旧 refreshToken 已被上游作废而丢失会话。
+    session_cb(&start_account);
+
     match sign_with_session(
         api,
         &start_account,
@@ -103,6 +108,7 @@ pub async fn run_account(
             ));
             let (acc, token) =
                 refresh_or_rebuild_session(api, &start_account, credential_key, log).await?;
+            session_cb(&acc);
             sign_with_session(api, &acc, &token, credential_key, opts, log).await
         }
         Err(e) => Err(e),
@@ -308,33 +314,68 @@ async fn sign_with_session(
         let (days, reward) = if err.is_some() {
             (None, None)
         } else {
-            let days = api.get_signin_state(access_token, &role.game_id).await?;
-            let rewards = api.get_signin_rewards(access_token, &role.game_id).await?;
-            let reward = rewards
-                .get((days - 1).max(0) as usize)
-                .map(|(n, num)| Reward {
+            // 奖励明细查询失败不应推翻已成功的 game_signin：签到本体已完成，
+            // 仅缺失天数/奖励展示元数据（旧代码用 `?` 会把成功误报成账号失败）。
+            let days = match api.get_signin_state(access_token, &role.game_id).await {
+                Ok(d) => Some(d),
+                Err(e) => {
+                    log(format!(
+                        "账号 {}（{}）：{} 签到状态查询失败（不影响已完成的签到）：{}",
+                        account.name,
+                        account.id,
+                        game_label(&role.game_id, role.game_name.as_deref()),
+                        e.0
+                    ));
+                    None
+                }
+            };
+            let rewards = match days {
+                Some(d) if d > 0 => api
+                    .get_signin_rewards(access_token, &role.game_id)
+                    .await
+                    .unwrap_or_default(),
+                _ => Vec::new(),
+            };
+            let reward = days.and_then(|d| {
+                rewards.get((d - 1).max(0) as usize).map(|(n, num)| Reward {
                     name: n.clone(),
                     num: *num,
-                });
+                })
+            });
 
-            log(format!(
-                "账号 {}（{}）：游戏 {} / {}：{}，本月第 {} 天{}",
-                account.name,
-                account.id,
-                game_label(&role.game_id, role.game_name.as_deref()),
-                role.role_name.as_deref().unwrap_or(&role.role_id),
-                if already {
-                    "今日已签到"
-                } else {
-                    "签到成功"
-                },
-                days,
-                reward
-                    .as_ref()
-                    .map(|r| format!("，奖励 {} x{}", r.name, r.num))
-                    .unwrap_or_default()
-            ));
-            (Some(days), reward)
+            if let Some(days) = days {
+                log(format!(
+                    "账号 {}（{}）：游戏 {} / {}：{}，本月第 {} 天{}",
+                    account.name,
+                    account.id,
+                    game_label(&role.game_id, role.game_name.as_deref()),
+                    role.role_name.as_deref().unwrap_or(&role.role_id),
+                    if already {
+                        "今日已签到"
+                    } else {
+                        "签到成功"
+                    },
+                    days,
+                    reward
+                        .as_ref()
+                        .map(|r| format!("，奖励 {} x{}", r.name, r.num))
+                        .unwrap_or_default()
+                ));
+            } else {
+                log(format!(
+                    "账号 {}（{}）：游戏 {} / {}：{}",
+                    account.name,
+                    account.id,
+                    game_label(&role.game_id, role.game_name.as_deref()),
+                    role.role_name.as_deref().unwrap_or(&role.role_id),
+                    if already {
+                        "今日已签到"
+                    } else {
+                        "签到成功"
+                    }
+                ));
+            }
+            (days, reward)
         };
 
         game_signins.push(GameSigninResult {
@@ -377,15 +418,13 @@ async fn sign_with_session(
         acc = ca;
     }
 
-    // 状态汇总：全部游戏失败，或 APP 签到失败且无任何游戏成功，才判为 failed；
-    // 其余情况视为 success（部分失败信息通过 error 字段透出，供前端展示）。
-    let all_games_failed = !game_signins.is_empty() && game_signins.iter().all(|g| !g.success);
-    let no_game_succeeded = !game_signins.iter().any(|g| g.success);
-    let status = if all_games_failed || (app_error.is_some() && no_game_succeeded) {
-        "failed".into()
-    } else {
-        "success".into()
-    };
+    let status = classify_signin_status(
+        &app_error,
+        &game_failures,
+        game_signins.iter().any(|g| g.success),
+        !game_signins.is_empty(),
+    )
+    .to_string();
 
     let mut failures: Vec<String> = Vec::new();
     if let Some(e) = &app_error {
@@ -419,6 +458,28 @@ async fn sign_with_session(
             skipped_reason: None,
         },
     ))
+}
+
+/// 判定账号签到结果状态：
+/// - `failed`：全部游戏失败，或 APP 失败且没有任何游戏成功；
+/// - `partial`：部分游戏成功但仍有游戏或 APP 未完成 —— 不写入 `signed_today`，
+///   交由调度器退避补签未完成项（签到接口均具备幂等/已签识别能力）；
+/// - `success`：核心签到项全部成功（或当日已全部签过）。
+fn classify_signin_status(
+    app_error: &Option<String>,
+    game_failures: &[String],
+    any_game_succeeded: bool,
+    has_games: bool,
+) -> &'static str {
+    let all_games_failed = has_games && !game_failures.is_empty() && !any_game_succeeded;
+    let no_game_succeeded = !any_game_succeeded;
+    if all_games_failed || (app_error.is_some() && no_game_succeeded) {
+        "failed"
+    } else if app_error.is_some() || !game_failures.is_empty() {
+        "partial"
+    } else {
+        "success"
+    }
 }
 
 async fn sign_app_idempotently(
@@ -846,6 +907,7 @@ pub fn summary_text(result: &RunResult) -> String {
     for acc in &result.accounts {
         let status = match acc.status.as_str() {
             "success" => "成功",
+            "partial" => "部分成功",
             "skipped" => "跳过",
             _ => "失败",
         };
@@ -946,5 +1008,38 @@ fn format_cloud(cd: &CloudDurationResult) -> String {
                 format!("- 云异环时长：今日已领{remained}")
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partial_game_failure_is_not_marked_full_success() {
+        let none = None;
+        let none_games: Vec<String> = Vec::new();
+        assert_eq!(
+            classify_signin_status(&none, &none_games, true, true),
+            "success"
+        );
+        let partial_games = vec!["异环: 超时".to_string()];
+        assert_eq!(
+            classify_signin_status(&none, &partial_games, true, true),
+            "partial"
+        );
+        let app_err = Some("timeout".to_string());
+        assert_eq!(
+            classify_signin_status(&app_err, &none_games, true, true),
+            "partial"
+        );
+        assert_eq!(
+            classify_signin_status(&app_err, &none_games, false, true),
+            "failed"
+        );
+        assert_eq!(
+            classify_signin_status(&none, &partial_games, false, true),
+            "failed"
+        );
     }
 }

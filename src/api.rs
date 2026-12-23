@@ -59,13 +59,71 @@ pub struct Api {
     pub client: reqwest::Client,
 }
 
+/// 传输层瞬时故障额外重试次数（不含首次请求）。
+const HTTP_RETRY_ATTEMPTS: u32 = 2;
+
+/// 是否属于可安全重试的 HTTP 状态（网关抖动、限流、请求超时）。
+pub(crate) fn is_retryable_status(status: u16) -> bool {
+    matches!(status, 408 | 425 | 429 | 500 | 502 | 503 | 504)
+}
+
+/// 第 `attempt` 次重试（0 起）前的退避毫秒数：约 1s、3s，加少量抖动防多账号同刻重试。
+fn retry_backoff_ms(attempt: u32) -> u64 {
+    use rand::Rng;
+    let base = match attempt {
+        0 => 900,
+        _ => 2_500,
+    };
+    base + rand::thread_rng().gen_range(0..300u32) as u64
+}
+
 impl Api {
     pub fn new() -> Self {
         let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(30))
+            // 单请求总超时从 30s 收紧到 20s，坏链路尽快失败并进入重试；
+            // 连接建立单独限制 8s，避免 5G 弱网下 SYN 黑洞拖死整轮签到。
+            .timeout(std::time::Duration::from_secs(20))
+            .connect_timeout(std::time::Duration::from_secs(8))
+            // 短连接池空闲回收 + TCP keepalive：降低 5G NAT 映射老化后复用死连接的概率。
+            .pool_idle_timeout(std::time::Duration::from_secs(30))
+            .pool_max_idle_per_host(4)
+            .tcp_keepalive(std::time::Duration::from_secs(15))
             .build()
             .expect("构建 HTTP 客户端失败");
         Self { client }
+    }
+
+    /// 定时调度前置网络探测：DNS 解析 + TCP 443 可达性（不发起业务请求）。
+    ///
+    /// 失败时不消耗当日签到尝试次数，网络恢复后下一次心跳即可立即补签。
+    pub async fn network_ready(&self) -> std::result::Result<(), String> {
+        let base = url::Url::parse(TAYGEDO_BASE_URL).map_err(|e| format!("URL 无效：{e}"))?;
+        let host = base
+            .host_str()
+            .ok_or_else(|| "API 地址缺少主机名".to_string())?;
+        let port = base.port_or_known_default().unwrap_or(443);
+        let lookup = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            tokio::net::lookup_host((host, port)),
+        )
+        .await
+        .map_err(|_| "上游域名 DNS 解析超时".to_string())?
+        .map_err(|e| format!("上游域名 DNS 解析失败：{e}"))?;
+        let addrs: Vec<std::net::SocketAddr> = lookup.collect();
+        if addrs.is_empty() {
+            return Err("上游域名 DNS 未返回任何地址".into());
+        }
+        for addr in addrs.iter().take(3) {
+            if let Ok(Ok(_stream)) = tokio::time::timeout(
+                std::time::Duration::from_secs(4),
+                tokio::net::TcpStream::connect(addr),
+            )
+            .await
+            {
+                return Ok(());
+            }
+        }
+        Err(format!("上游 TCP {port} 连接超时（5G/WAN 链路可能未就绪）"))
     }
 
     // ---- 登录相关 ----
@@ -820,19 +878,8 @@ impl Api {
     // ---- 底层请求 ----
 
     async fn get_text(&self, url: &str, headers: HeaderMap) -> Result<(u16, String)> {
-        let resp = self
-            .client
-            .get(url)
-            .headers(headers)
-            .send()
+        self.request_text(reqwest::Method::GET, url, headers, String::new())
             .await
-            .map_err(|e| ApiError(format!("请求失败：{e}")))?;
-        let status = resp.status().as_u16();
-        let text = resp
-            .text()
-            .await
-            .map_err(|e| ApiError(format!("读取响应失败：{e}")))?;
-        Ok((status, text))
     }
 
     async fn post_form(
@@ -841,20 +888,58 @@ impl Api {
         headers: HeaderMap,
         body: String,
     ) -> Result<(u16, String)> {
-        let resp = self
-            .client
-            .post(url)
-            .headers(headers)
-            .body(body)
-            .send()
+        self.request_text(reqwest::Method::POST, url, headers, body)
             .await
-            .map_err(|e| ApiError(format!("请求失败：{e}")))?;
-        let status = resp.status().as_u16();
-        let text = resp
-            .text()
-            .await
-            .map_err(|e| ApiError(format!("读取响应失败：{e}")))?;
-        Ok((status, text))
+    }
+
+    /// 带指数退避的请求发送：连接失败、超时及 408/429/5xx 网关错误最多重试
+    /// [`HTTP_RETRY_ATTEMPTS`] 次；4xx 业务错误（含 401/402 鉴权失效）不重试，
+    /// 交由 runner 的会话刷新/重建分支处理。
+    async fn request_text(
+        &self,
+        method: reqwest::Method,
+        url: &str,
+        headers: HeaderMap,
+        body: String,
+    ) -> Result<(u16, String)> {
+        let mut last_err: Option<ApiError> = None;
+        for attempt in 0..=HTTP_RETRY_ATTEMPTS {
+            if attempt > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(retry_backoff_ms(
+                    attempt - 1,
+                )))
+                .await;
+            }
+            let req = self
+                .client
+                .request(method.clone(), url)
+                .headers(headers.clone())
+                .body(body.clone());
+            match req.send().await {
+                Ok(resp) => {
+                    let status = resp.status().as_u16();
+                    if is_retryable_status(status) && attempt < HTTP_RETRY_ATTEMPTS {
+                        last_err = Some(ApiError(format!("HTTP {status} 网关/服务暂不可用")));
+                        continue;
+                    }
+                    let text = resp
+                        .text()
+                        .await
+                        .map_err(|e| ApiError(format!("读取响应失败：{e}")))?;
+                    return Ok((status, text));
+                }
+                Err(e) if (e.is_connect() || e.is_timeout()) && attempt < HTTP_RETRY_ATTEMPTS => {
+                    last_err = Some(ApiError(format!("请求网络异常（将重试）：{e}")));
+                }
+                Err(e) => {
+                    return Err(ApiError(format!(
+                        "请求失败（已尝试 {} 次）：{e}",
+                        attempt + 1
+                    )));
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| ApiError("请求失败：未知网络错误".into())))
     }
 }
 
@@ -1039,4 +1124,27 @@ fn is_ok(status: u16) -> bool {
 
 fn url_encode(s: &str) -> String {
     url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retryable_status_only_transient_classes() {
+        for s in [408, 425, 429, 500, 502, 503, 504] {
+            assert!(is_retryable_status(s), "{s} 应触发重试");
+        }
+        for s in [200, 400, 401, 402, 403, 404, 422] {
+            assert!(!is_retryable_status(s), "{s} 不应盲目重试");
+        }
+    }
+
+    #[test]
+    fn retry_backoff_grows_between_attempts() {
+        let first = retry_backoff_ms(0);
+        let second = retry_backoff_ms(1);
+        assert!((900..1200).contains(&first));
+        assert!((2500..2800).contains(&second));
+    }
 }

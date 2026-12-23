@@ -12,16 +12,180 @@ use crate::runner::{self, RunOptions};
 use crate::store::Store;
 use crate::web_security::CryptoManager;
 
+/// 当前/最近一次签到运行状态，供 `/api/status` 与 LuCI 轮询展示真实结果。
+#[derive(Debug, Default)]
+pub(crate) struct RunInfo {
+    pub running: bool,
+    pub trigger: String,
+    pub current_ids: Vec<String>,
+    pub last_result: Option<RunResult>,
+}
+
+/// 内存环形日志缓存容量：覆盖整个签到高峰与开机补签过程，打开前端即可回溯。
+pub const LOG_RING_CAPACITY: usize = 2000;
+
+pub struct LogBatch {
+    pub logs: Vec<LogEntry>,
+    pub latest_seq: u64,
+    pub buffered: usize,
+}
+
+/// 固定容量 O(1) 内存环形缓冲（VecDeque 出队头无 memmove）。
+#[derive(Default)]
+pub struct LogRing {
+    entries: std::collections::VecDeque<LogEntry>,
+    seq: u64,
+}
+
+impl LogRing {
+    pub fn push(
+        &mut self,
+        level: &str,
+        category: Option<&str>,
+        account: Option<(String, String)>,
+        mut message: String,
+    ) -> u64 {
+        self.seq = self.seq.saturating_add(1);
+        let seq = self.seq;
+        let mut account_id = None;
+        let mut account_name = None;
+        if let Some((id, name)) = account {
+            let stripped = strip_account_prefix(&message, &id, &name);
+            if stripped != message {
+                message = stripped.to_string();
+            }
+            account_id = Some(id);
+            account_name = Some(name);
+        }
+        let norm_level = normalize_log_level(level, &message).to_string();
+        let cat = category
+            .filter(|c| *c != "auto" && !c.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| infer_log_category(&message, account_id.is_some()).to_string());
+        self.entries.push_back(LogEntry {
+            seq,
+            ts: crate::time::log_ts(),
+            level: norm_level,
+            category: cat,
+            account_id,
+            account_name,
+            message,
+        });
+        while self.entries.len() > LOG_RING_CAPACITY {
+            self.entries.pop_front();
+        }
+        seq
+    }
+
+    pub fn snapshot(&self, limit: usize) -> LogBatch {
+        let start = self.entries.len().saturating_sub(limit);
+        let logs: Vec<LogEntry> = self.entries.iter().skip(start).cloned().collect();
+        LogBatch {
+            logs,
+            latest_seq: self.seq,
+            buffered: self.entries.len(),
+        }
+    }
+}
+
+fn strip_account_prefix<'a>(msg: &'a str, id: &str, name: &str) -> &'a str {
+    for prefix in [
+        format!("账号 {name}（{id}）："),
+        format!("账号 {name}："),
+        format!("账号 {id}："),
+    ] {
+        if let Some(rest) = msg.strip_prefix(&prefix) {
+            return rest.trim_start();
+        }
+    }
+    msg
+}
+
+/// runner 回调过去一律以 info 入库，导致「签到失败」与正常日志同色。
+/// 这里把明确的单项失败/异常提示升级为 warn（账号整体失败由 service 显式推 error）。
+fn normalize_log_level<'a>(level: &'a str, message: &str) -> &'a str {
+    if level == "error" || level == "warn" {
+        return level;
+    }
+    let failure_markers = [
+        "失败：",
+        "签到失败",
+        "刷新失败",
+        "重建失败",
+        "查询失败",
+        "获取失败",
+        "网络异常",
+    ];
+    if failure_markers.iter().any(|m| message.contains(m)) {
+        "warn"
+    } else {
+        "info"
+    }
+}
+
+/// 依据文本推断分类（`category = "auto"` 或未指定分类时）。
+fn infer_log_category(message: &str, has_account: bool) -> &'static str {
+    if message.contains("刷新")
+        || message.contains("重建会话")
+        || message.contains("会话失效")
+        || message.contains("token")
+        || message.contains("Token")
+        || message.contains("验证")
+        || message.contains("登录")
+    {
+        "session"
+    } else if message.contains("定时")
+        || message.contains("补签")
+        || message.contains("退避")
+        || message.contains("重试次数")
+        || message.contains("尝试次数")
+        || message.contains("时钟")
+        || message.contains("NTP")
+    {
+        "scheduler"
+    } else if message.contains("DNS")
+        || message.contains("上游")
+        || message.contains("TCP")
+        || message.contains("不可达")
+        || message.contains("网络未就绪")
+    {
+        "network"
+    } else if message.contains("配置")
+        || message.contains("网段")
+        || message.contains("存储")
+        || message.contains("密钥")
+    {
+        "system"
+    } else if message.contains("APP 签到")
+        || message.contains("游戏 ")
+        || message.contains("金币")
+        || message.contains("帖子")
+        || message.contains("云异环")
+        || message.contains("浏览")
+        || message.contains("点赞")
+        || message.contains("分享")
+    {
+        "task"
+    } else if has_account {
+        "signin"
+    } else {
+        "system"
+    }
+}
+
 pub struct AppState {
     pub api: Api,
     pub store: Store,
     pub accounts: RwLock<Vec<Account>>,
     pub config: RwLock<Config>,
     pub state: RwLock<HashMap<String, String>>,
-    pub logs: std::sync::Mutex<Vec<LogEntry>>,
+    pub log_ring: std::sync::Mutex<LogRing>,
     /// 验证码设备身份：phone -> (identity, 发送时间 unix 秒)。带 TTL，防内存泄漏。
     pub pending_devices: std::sync::Mutex<HashMap<String, (DeviceIdentity, i64)>>,
-    pub run_lock: Mutex<()>,
+    pub run_lock: Arc<Mutex<()>>,
+    pub scheduler_notify: tokio::sync::Notify,
+    pub(crate) scheduler_state: std::sync::Mutex<crate::scheduler::SchedulerRuntime>,
+    pub(crate) run_info: std::sync::Mutex<RunInfo>,
     /// 登录会话：token -> (过期 unix 秒, 所属用户名)。
     ///
     /// 仅 `webui` 形态存在——OpenWrt 形态由 LuCI/ubus 会话负责身份，
@@ -208,6 +372,7 @@ impl AppState {
         if config.web_password_version.is_none() {
             config.web_password_version = Some(crate::crypto::PWD_HASH_V1);
         }
+        config.max_retries = config.max_retries.min(20);
         store.save_config(&config)?;
 
         // 免鉴权模式：环境变量 TAYGEDO_NO_AUTH=1/true/yes/on 时开启。
@@ -226,15 +391,19 @@ impl AppState {
         let lan = LanMatcher::new(&config.lan_cidrs);
 
         let run_state = store.load_state()?;
+        let scheduler_runtime = crate::scheduler::load_runtime(&store);
         let app = Arc::new(Self {
             api: Api::new(),
             store,
             accounts: RwLock::new(accounts),
             config: RwLock::new(config),
             state: RwLock::new(run_state),
-            logs: std::sync::Mutex::new(Vec::new()),
+            log_ring: std::sync::Mutex::new(LogRing::default()),
             pending_devices: std::sync::Mutex::new(HashMap::new()),
-            run_lock: Mutex::new(()),
+            run_lock: Arc::new(Mutex::new(())),
+            scheduler_notify: tokio::sync::Notify::new(),
+            scheduler_state: std::sync::Mutex::new(scheduler_runtime),
+            run_info: std::sync::Mutex::new(RunInfo::default()),
             #[cfg(feature = "webui")]
             sessions: std::sync::Mutex::new(HashMap::new()),
             #[cfg(feature = "webui")]
@@ -360,23 +529,38 @@ impl AppState {
     }
 
     pub fn push_log(&self, level: &str, message: String) {
-        let ts = crate::time::log_ts();
-        let mut logs = self.logs.lock().unwrap();
-        logs.push(LogEntry {
-            ts,
-            level: level.to_string(),
-            message,
-        });
-        if logs.len() > 500 {
-            let excess = logs.len() - 500;
-            logs.drain(0..excess);
-        }
+        self.log_ring
+            .lock()
+            .unwrap()
+            .push(level, None, None, message);
     }
 
-    pub fn recent_logs(&self, limit: usize) -> Vec<LogEntry> {
-        let logs = self.logs.lock().unwrap();
-        let start = logs.len().saturating_sub(limit);
-        logs[start..].to_vec()
+    pub fn push_log_category(&self, level: &str, category: &str, message: String) {
+        self.log_ring
+            .lock()
+            .unwrap()
+            .push(level, Some(category), None, message);
+    }
+
+    /// 记录账号维度日志：账号信息存入结构化字段，剥离消息里重复的前缀。
+    pub fn push_account_log(
+        &self,
+        level: &str,
+        category: &str,
+        account_id: &str,
+        account_name: &str,
+        message: String,
+    ) {
+        self.log_ring.lock().unwrap().push(
+            level,
+            Some(category),
+            Some((account_id.to_string(), account_name.to_string())),
+            message,
+        );
+    }
+
+    pub fn log_snapshot(&self, limit: usize) -> LogBatch {
+        self.log_ring.lock().unwrap().snapshot(limit)
     }
 }
 
@@ -693,15 +877,86 @@ fn parse_bool_env(v: &str) -> bool {
     )
 }
 
-/// 执行签到（手动触发或调度触发）。`only` 为 None 时运行全部账号。
-pub async fn run_signin(state: &AppState, force: bool, only: Option<&[String]>) -> RunResult {
-    let _guard = state.run_lock.lock().await;
+/// 单账号执行超时上限：防止个别连接挂起永久占住全局签到队列。
+const ACCOUNT_RUN_TIMEOUT_SECS: u64 = 240;
+
+/// 手动触发（默认或指定账号）。`only` 为 None 时运行全部账号。
+pub async fn run_signin(state: &Arc<AppState>, force: bool, only: Option<&[String]>) -> RunResult {
+    let guard = state.run_lock.clone().lock_owned().await;
+    run_signin_with_guard(state, force, only, "manual", guard).await
+}
+
+/// 定时调度入口（`force=false`，退避与补签由 scheduler 状态机驱动）。
+pub(crate) async fn run_scheduled_signin(
+    state: &Arc<AppState>,
+    only: Option<&[String]>,
+) -> RunResult {
+    let guard = state.run_lock.clone().lock_owned().await;
+    run_signin_with_guard(state, false, only, "schedule", guard).await
+}
+
+/// 后台非阻塞触发（LuCI 手动签到）：若已有任务持锁则立即返回 `false`。
+///
+/// 在 spawn 之前就同步占好锁并置位 `run_info.running`，前端拿到响应后第一次轮询
+/// 也绝不会误读到上一次残留的 `running=false`。
+pub(crate) fn spawn_background_signin(state: &Arc<AppState>, force: bool, only: &[String]) -> bool {
+    let Ok(guard) = state.run_lock.clone().try_lock_owned() else {
+        return false;
+    };
+    {
+        let mut info = state.run_info.lock().unwrap();
+        info.running = true;
+        info.trigger = "manual".into();
+        info.current_ids = only.to_vec();
+    }
+    let state_cloned = state.clone();
+    let ids = only.to_vec();
+    tokio::spawn(async move {
+        run_signin_with_guard(&state_cloned, force, Some(&ids), "manual", guard).await;
+    });
+    true
+}
+
+async fn run_signin_with_guard(
+    state: &Arc<AppState>,
+    force: bool,
+    only: Option<&[String]>,
+    trigger: &str,
+    _run_guard: tokio::sync::OwnedMutexGuard<()>,
+) -> RunResult {
     let started_at = crate::time::shanghai_datetime();
     let today = crate::time::shanghai_date();
 
-    state.push_log("info", format!("开始执行签到：forceRun={force}"));
+    let trigger_label = if trigger == "schedule" {
+        "定时调度"
+    } else {
+        "手动触发"
+    };
+    let scope_label = match only {
+        Some(_) => "指定账号",
+        None => "全部账号",
+    };
+    let force_label = if force {
+        "强制执行"
+    } else {
+        "跳过今日已签"
+    };
+    state.push_log_category(
+        "info",
+        "signin",
+        format!("开始执行签到：{trigger_label} · {scope_label} · {force_label}"),
+    );
 
     let accounts = state.accounts.read().await.clone();
+    {
+        let mut info = state.run_info.lock().unwrap();
+        info.running = true;
+        info.trigger = trigger.to_string();
+        info.current_ids = match only {
+            Some(ids) => ids.to_vec(),
+            None => accounts.iter().map(|a| a.id.clone()).collect(),
+        };
+    }
     let config = state.config.read().await.clone();
     let credential_key = config.credential_key.clone();
     let opts = RunOptions {
@@ -712,7 +967,7 @@ pub async fn run_signin(state: &AppState, force: bool, only: Option<&[String]>) 
 
     let mut updated_accounts = accounts.clone();
     let mut results: Vec<AccountResult> = Vec::new();
-    let state_map = state.state.read().await.clone();
+    let mut state_map = state.state.read().await.clone();
     // id → 索引，避免内层循环 O(n²)
     let mut updated_by_id: HashMap<String, usize> = HashMap::new();
     for (i, a) in updated_accounts.iter().enumerate() {
@@ -730,12 +985,12 @@ pub async fn run_signin(state: &AppState, force: bool, only: Option<&[String]>) 
             .map(|d| d == &today)
             .unwrap_or(false);
         if !force && already {
-            state.push_log(
+            state.push_account_log(
                 "info",
-                format!(
-                    "账号 {}（{}）：今日已成功签到，跳过",
-                    account.name, account.id
-                ),
+                "signin",
+                &account.id,
+                &account.name,
+                "今日已成功签到，幂等跳过".into(),
             );
             results.push(AccountResult {
                 id: account.id.clone(),
@@ -751,25 +1006,57 @@ pub async fn run_signin(state: &AppState, force: bool, only: Option<&[String]>) 
             continue;
         }
 
-        state.push_log(
+        state.push_account_log(
             "info",
-            format!("账号 {}（{}）：开始签到", account.name, account.id),
+            "signin",
+            &account.id,
+            &account.name,
+            "开始签到".into(),
         );
-        let mut cb = |m: String| {
-            state.push_log("info", m);
+        // 捕获 run_account 中途回调的轮换 token：超时中断或后续步骤报错也不丢失新会话。
+        let mut refreshed: Option<Account> = None;
+        let outcome = {
+            let mut cb = |m: String| {
+                state.push_account_log("info", "auto", &account.id, &account.name, m);
+            };
+            let mut session_cb = |acc: &Account| {
+                refreshed = Some(acc.clone());
+            };
+            tokio::time::timeout(
+                std::time::Duration::from_secs(ACCOUNT_RUN_TIMEOUT_SECS),
+                runner::run_account(
+                    &state.api,
+                    account,
+                    Some(&credential_key),
+                    &opts,
+                    &mut cb,
+                    &mut session_cb,
+                ),
+            )
+            .await
         };
-        match runner::run_account(&state.api, account, Some(&credential_key), &opts, &mut cb).await
-        {
-            Ok((updated, res)) => {
+        match outcome {
+            Ok(Ok((updated, res))) => {
                 if let Some(&idx) = updated_by_id.get(account.id.as_str()) {
                     updated_accounts[idx] = updated;
                 }
+                if res.status == "success" {
+                    state_map.insert(account.id.clone(), today.clone());
+                }
                 results.push(res);
             }
-            Err(e) => {
-                state.push_log(
+            Ok(Err(e)) => {
+                if let Some(acc) = refreshed.take() {
+                    if let Some(&idx) = updated_by_id.get(acc.id.as_str()) {
+                        updated_accounts[idx] = acc;
+                    }
+                }
+                state.push_account_log(
                     "error",
-                    format!("账号 {}（{}）：签到失败：{}", account.name, account.id, e.0),
+                    "signin",
+                    &account.id,
+                    &account.name,
+                    format!("签到失败：{}", e.0),
                 );
                 results.push(AccountResult {
                     id: account.id.clone(),
@@ -783,14 +1070,28 @@ pub async fn run_signin(state: &AppState, force: bool, only: Option<&[String]>) 
                     skipped_reason: None,
                 });
             }
-        }
-    }
-
-    // 更新已签到状态
-    let mut new_state = state_map.clone();
-    for r in &results {
-        if r.status == "success" {
-            new_state.insert(r.id.clone(), today.clone());
+            Err(_) => {
+                if let Some(acc) = refreshed.take() {
+                    if let Some(&idx) = updated_by_id.get(acc.id.as_str()) {
+                        updated_accounts[idx] = acc;
+                    }
+                }
+                let msg = format!(
+                    "执行超过 {ACCOUNT_RUN_TIMEOUT_SECS} 秒未完成，已超时中断（后续将自动重试）"
+                );
+                state.push_account_log("error", "signin", &account.id, &account.name, msg.clone());
+                results.push(AccountResult {
+                    id: account.id.clone(),
+                    name: account.name.clone(),
+                    status: "failed".into(),
+                    app_signin: None,
+                    game_signins: vec![],
+                    coin_tasks: None,
+                    cloud_duration: None,
+                    error: Some(msg),
+                    skipped_reason: None,
+                });
+            }
         }
     }
 
@@ -798,13 +1099,16 @@ pub async fn run_signin(state: &AppState, force: bool, only: Option<&[String]>) 
     if let Err(e) = state.store.save_accounts(&updated_accounts) {
         state.push_log("error", format!("保存账号数据失败: {e}"));
     }
-    *state.state.write().await = new_state.clone();
-    if let Err(e) = state.store.save_state(&new_state) {
+    *state.state.write().await = state_map.clone();
+    if let Err(e) = state.store.save_state(&state_map) {
         state.push_log("error", format!("保存签到状态失败: {e}"));
     }
 
     let success_count = results.iter().filter(|r| r.status == "success").count();
-    let failed_count = results.iter().filter(|r| r.status == "failed").count();
+    let failed_count = results
+        .iter()
+        .filter(|r| r.status == "failed" || r.status == "partial")
+        .count();
     let skipped_count = results.iter().filter(|r| r.status == "skipped").count();
     let finished_at = crate::time::shanghai_datetime();
 
@@ -818,12 +1122,28 @@ pub async fn run_signin(state: &AppState, force: bool, only: Option<&[String]>) 
         summary: String::new(),
     };
     result.summary = runner::summary_text(&result);
-    state.push_log("info", result.summary.clone());
-    state.push_log(
-        "info",
+    {
+        let mut info = state.run_info.lock().unwrap();
+        info.running = false;
+        info.current_ids.clear();
+        info.last_result = Some(result.clone());
+    }
+    let completed_ids: Vec<String> = result
+        .accounts
+        .iter()
+        .filter(|r| r.status == "success" || r.status == "skipped")
+        .map(|r| r.id.clone())
+        .collect();
+    crate::scheduler::clear_progress_for(state, &completed_ids);
+    state.push_log_category(
+        if failed_count > 0 { "warn" } else { "info" },
+        "signin",
         format!(
-            "签到结束：成功 {}，失败 {}，跳过 {}",
-            success_count, failed_count, skipped_count
+            "签到结束：成功 {}，未完成 {}，跳过 {}（本轮 {} 个账号）",
+            success_count,
+            failed_count,
+            skipped_count,
+            result.accounts.len()
         ),
     );
 
@@ -1011,5 +1331,50 @@ pub async fn set_schedule(state: &AppState, id: &str, time: Option<&str>) -> Res
         }
     }
     state.store.save_config(&config)?;
+    drop(config);
+    crate::scheduler::reset_progress_for_change(state, Some(id));
     Ok(())
+}
+
+#[cfg(test)]
+mod log_ring_tests {
+    use super::*;
+
+    #[test]
+    fn ring_buffer_evicts_oldest_and_keeps_monotonic_seq() {
+        let mut ring = LogRing::default();
+        for i in 0..(LOG_RING_CAPACITY + 25) {
+            ring.push("info", Some("system"), None, format!("事件 {i}"));
+        }
+        let batch = ring.snapshot(10000);
+        assert_eq!(batch.buffered, LOG_RING_CAPACITY);
+        assert_eq!(batch.logs.len(), LOG_RING_CAPACITY);
+        assert_eq!(batch.logs[0].message, "事件 25");
+        assert_eq!(batch.latest_seq, (LOG_RING_CAPACITY + 25) as u64);
+        assert_eq!(batch.logs.last().unwrap().seq, batch.latest_seq);
+    }
+
+    #[test]
+    fn account_prefix_stripped_and_runner_failure_upgraded_to_warn() {
+        let mut ring = LogRing::default();
+        ring.push(
+            "info",
+            Some("auto"),
+            Some(("abc123".into(), "主号".into())),
+            "账号 主号（abc123）：游戏 幻塔 / UID1：签到失败：网络超时".into(),
+        );
+        ring.push(
+            "info",
+            Some("auto"),
+            Some(("abc123".into(), "主号".into())),
+            "账号 主号（abc123）：APP 签到：获得 20 金币".into(),
+        );
+        let b = ring.snapshot(10);
+        assert_eq!(b.logs[0].account_name.as_deref(), Some("主号"));
+        assert_eq!(b.logs[0].level, "warn");
+        assert_eq!(b.logs[0].category, "task");
+        assert_eq!(b.logs[0].message, "游戏 幻塔 / UID1：签到失败：网络超时");
+        assert_eq!(b.logs[1].level, "info");
+        assert_eq!(b.logs[1].category, "task");
+    }
 }

@@ -36,6 +36,7 @@ var TGD = (function () {
 		signin: rpc.declare({ object: 'luci.taygedo', method: 'signin', params: ['sid', 'id'] }),
 		schedule_set: rpc.declare({ object: 'luci.taygedo', method: 'schedule_set', params: ['sid', 'id', 'body'] }),
 		logs: rpc.declare({ object: 'luci.taygedo', method: 'logs', params: ['sid', 'limit'] }),
+		status: rpc.declare({ object: 'luci.taygedo', method: 'status', params: ['sid'] }),
 		send_code: rpc.declare({ object: 'luci.taygedo', method: 'send_code', params: ['sid', 'body'] })
 	};
 
@@ -99,9 +100,12 @@ var TGD = (function () {
 		if (path === '/api/meta' && method === 'GET')
 			return rpcCall.meta();
 
+		if (path === '/api/status' && method === 'GET')
+			return rpcCall.status(sid());
+
 		var lm = path.match(/^\/api\/logs(?:\?limit=(\d+))?/);
 		if (lm)
-			return rpcCall.logs(sid(), String(lm[1] ? +lm[1] : 200));
+			return rpcCall.logs(sid(), String(lm[1] ? Math.min(+lm[1], 2000) : 1000));
 
 		throw unsupported(path, method);
 	}
@@ -270,22 +274,44 @@ var TGD_CSS = [
 	'.tgd-root .tgd-panel-head { display: flex; align-items: center; justify-content: space-between; padding: 16px 20px; border-bottom: 1px solid var(--tgd-outline); }',
 	'.tgd-root .tgd-panel-head h2 { font-size: 15px; font-weight: 700; display: flex; align-items: center; gap: 8px; color: var(--tgd-text-primary); }',
 	'.tgd-root .tgd-panel-head h2 svg { width: 18px; height: 18px; color: var(--tgd-primary); }',
-	'.tgd-root .tgd-logs { height: 400px; overflow-y: auto; padding: 14px 18px; background: #0f172a;',
-	'  font-family: var(--tgd-mono); font-size: 12px; line-height: 1.7; -webkit-overflow-scrolling: touch; }',
-	'.tgd-root .tgd-log-line { color: #e2e8f0; word-break: break-all; margin-bottom: 2px; }',
-	'.tgd-root .tgd-log-line .tgd-ts { color: #64748b; margin-right: 8px; }',
-	'.tgd-root .tgd-log-line .tgd-lv { font-weight: 700; margin-right: 8px; border-radius: 4px; padding: 1px 4px; font-size: 10.5px; }',
-	'.tgd-root .tgd-log-line.tgd-info .tgd-lv { color: #38bdf8; background: rgba(56, 189, 248, 0.12); }',
-	'.tgd-root .tgd-log-line.tgd-error .tgd-lv { color: #f43f5e; background: rgba(244, 63, 94, 0.12); }',
-	'.tgd-root .tgd-log-line.tgd-warn .tgd-lv { color: #fbbf24; background: rgba(251, 191, 36, 0.12); }',
-	'.tgd-root .tgd-log-empty { color: #64748b; padding: 20px 0; text-align: center; }',
-	'.tgd-root .tgd-log-tabs { display: flex; gap: 6px; padding: 10px 16px; background: rgba(248, 250, 252, 0.6);',
-	'  border-bottom: 1px solid var(--tgd-outline); overflow-x: auto; -webkit-overflow-scrolling: touch; scrollbar-width: none; }',
-	'.tgd-root .tgd-log-tabs::-webkit-scrollbar { display: none; }',
-	'.tgd-root .tgd-log-tab { padding: 5px 14px; border-radius: var(--tgd-radius-full); font-size: 12px; font-weight: 600;',
+	'.tgd-root .tgd-logs { height: 460px; overflow-y: auto; padding: 10px 12px; background: #0b1220;',
+	'  font-family: var(--tgd-mono), "PingFang SC", "Microsoft YaHei", sans-serif; font-size: 12.5px; line-height: 1.55; -webkit-overflow-scrolling: touch; }',
+	'.tgd-root .tgd-log-line { display: flex; align-items: baseline; flex-wrap: wrap; column-gap: 8px; row-gap: 3px;',
+	'  padding: 4px 8px; margin-bottom: 2px; border-radius: 6px; border-left: 3px solid transparent; }',
+	'.tgd-root .tgd-log-line:hover { background: rgba(255, 255, 255, 0.04); }',
+	'.tgd-root .tgd-log-line.tgd-warn { border-left-color: rgba(251, 191, 36, 0.75); background: rgba(251, 191, 36, 0.05); }',
+	'.tgd-root .tgd-log-line.tgd-error { border-left-color: #f43f5e; background: rgba(244, 63, 94, 0.09); }',
+	'.tgd-root .tgd-log-line .tgd-ts { color: #64748b; font-size: 11.5px; flex: none; }',
+	'.tgd-root .tgd-log-line .tgd-lv { min-width: 42px; text-align: center; font-weight: 700; border-radius: 4px; padding: 1px 5px; font-size: 10px; letter-spacing: .3px; flex: none; }',
+	'.tgd-root .tgd-log-line.tgd-info .tgd-lv { color: #38bdf8; background: rgba(56, 189, 248, 0.13); }',
+	'.tgd-root .tgd-log-line.tgd-error .tgd-lv { color: #fb7185; background: rgba(244, 63, 94, 0.18); }',
+	'.tgd-root .tgd-log-line.tgd-warn .tgd-lv { color: #fbbf24; background: rgba(251, 191, 36, 0.16); }',
+	'.tgd-root .tgd-log-line .tgd-cat { font-size: 10.5px; font-weight: 600; border-radius: 4px; padding: 0 6px; line-height: 18px; flex: none; }',
+	'.tgd-root .tgd-cat-scheduler { color: #d8b4fe; background: rgba(192, 132, 252, 0.14); }',
+	'.tgd-root .tgd-cat-signin { color: #6ee7b7; background: rgba(52, 211, 153, 0.14); }',
+	'.tgd-root .tgd-cat-task { color: #93c5fd; background: rgba(96, 165, 250, 0.14); }',
+	'.tgd-root .tgd-cat-session { color: #5eead4; background: rgba(45, 212, 191, 0.14); }',
+	'.tgd-root .tgd-cat-network { color: #fdba74; background: rgba(251, 146, 60, 0.14); }',
+	'.tgd-root .tgd-cat-system { color: #cbd5e1; background: rgba(148, 163, 184, 0.15); }',
+	'.tgd-root .tgd-log-line .tgd-acc-tag { font-size: 11px; color: #e2e8f0; background: rgba(255,255,255,0.09); border-radius: 4px;',
+	'  padding: 0 7px; line-height: 18px; max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: none; }',
+	'.tgd-root .tgd-log-line .tgd-acc-tag.tgd-sys { color: #64748b; background: rgba(148,163,184,0.08); }',
+	'.tgd-root .tgd-log-line .tgd-msg { flex: 1 1 260px; min-width: 0; color: #e2e8f0; white-space: pre-wrap; word-break: break-word; }',
+	'.tgd-root .tgd-log-empty { color: #64748b; padding: 24px 0; text-align: center; }',
+	'.tgd-root .tgd-log-count { font-size: 11.5px; font-weight: 600; color: var(--tgd-text-secondary); background: rgba(241,245,249,0.9); border-radius: 99px; padding: 3px 10px; }',
+	'.tgd-root .tgd-log-cache-hint { padding: 6px 16px; font-size: 11.5px; color: var(--tgd-text-secondary); background: rgba(248,250,252,0.8); border-bottom: 1px solid var(--tgd-outline); }',
+	'.tgd-root .tgd-log-tabs, .tgd-root .tgd-cat-tabs { display: flex; gap: 6px; padding: 8px 16px; background: rgba(248, 250, 252, 0.6);',
+	'  overflow-x: auto; align-items: center; scrollbar-width: none; -webkit-overflow-scrolling: touch; }',
+	'.tgd-root .tgd-log-tabs, .tgd-root .tgd-cat-tabs { border-bottom: 1px solid var(--tgd-outline); }',
+	'.tgd-root .tgd-log-tabs::-webkit-scrollbar, .tgd-root .tgd-cat-tabs::-webkit-scrollbar { display: none; }',
+	'.tgd-root .tgd-log-tab, .tgd-root .tgd-cat-btn { padding: 4px 12px; border-radius: var(--tgd-radius-full); font-size: 12px; font-weight: 600;',
 	'  cursor: pointer; white-space: nowrap; border: 1px solid transparent; background: transparent; color: var(--tgd-text-secondary); transition: all .15s; }',
-	'.tgd-root .tgd-log-tab:hover { background: rgba(0,0,0,0.04); color: var(--tgd-text-primary); }',
-	'.tgd-root .tgd-log-tab.tgd-active { background: var(--tgd-primary); color: #fff; box-shadow: 0 2px 8px var(--tgd-primary-glow); }',
+	'.tgd-root .tgd-cat-btn { font-size: 11.5px; padding: 3px 10px; }',
+	'.tgd-root .tgd-log-tab:hover, .tgd-root .tgd-cat-btn:hover { background: rgba(0,0,0,0.04); color: var(--tgd-text-primary); }',
+	'.tgd-root .tgd-log-tab.tgd-active, .tgd-root .tgd-cat-btn.tgd-active { background: var(--tgd-primary); color: #fff; box-shadow: 0 2px 8px var(--tgd-primary-glow); }',
+	'.tgd-root .tgd-log-select { margin-left: auto; flex: none; font-size: 11.5px; padding: 4px 8px; border-radius: 8px; border: 1px solid var(--tgd-outline); background: #fff; color: var(--tgd-text-primary); }',
+	'.tgd-root .tgd-badge.tgd-retry { background: #fef3c7; color: #b45309; }',
+	'.tgd-root .tgd-badge.tgd-stop { background: #fee2e2; color: #b91c1c; }',
 	'.tgd-root .tgd-login-wrap { display: flex; align-items: center; justify-content: center; padding: 30px 16px; }',
 	'.tgd-root .tgd-login-card { width: 100%; max-width: 420px; border-radius: var(--tgd-radius-modal); padding: 36px 30px; text-align: center; }',
 	'.tgd-root .tgd-login-card .tgd-logo { width: 56px; height: 56px; border-radius: 18px; margin: 0 auto 16px;',
@@ -399,9 +425,20 @@ function mainHtml() {
 		'<div class="tgd-main">',
 		'  <div class="tgd-accounts" id="tgd-accounts"></div>',
 		'  <div class="tgd-panel">',
-		'    <div class="tgd-panel-head"><h2>' + ICONS.clock + ' 运行日志</h2>',
-		'      <button class="tgd-btn" id="tgd-refresh-logs" title="刷新">' + ICONS.refresh + '</button></div>',
-		'    <div class="tgd-log-tabs" id="tgd-log-tabs"><button class="tgd-log-tab tgd-active" data-filter="all">全部</button></div>',
+		'    <div class="tgd-panel-head"><h2>' + ICONS.clock + ' 运行日志 <span class="tgd-log-count" id="tgd-log-count">加载中…</span></h2>',
+		'      <button class="tgd-btn" id="tgd-refresh-logs" title="立即拉取后端环形缓存日志">' + ICONS.refresh + '</button></div>',
+		'    <div class="tgd-log-cache-hint">内存环形缓存最多保留 2000 条：后端持续累积，打开页面即可回溯本次服务运行以来的日志</div>',
+		'    <div class="tgd-log-tabs" id="tgd-log-tabs"><button class="tgd-log-tab tgd-active" data-filter="all">全部账号</button></div>',
+		'    <div class="tgd-cat-tabs" id="tgd-log-cats">',
+		'      <button class="tgd-cat-btn tgd-active" data-cat="all">全部类型</button>',
+		'      <button class="tgd-cat-btn" data-cat="scheduler">定时调度</button>',
+		'      <button class="tgd-cat-btn" data-cat="signin">签到执行</button>',
+		'      <button class="tgd-cat-btn" data-cat="task">任务明细</button>',
+		'      <button class="tgd-cat-btn" data-cat="session">会话鉴权</button>',
+		'      <button class="tgd-cat-btn" data-cat="network">网络状态</button>',
+		'      <button class="tgd-cat-btn" data-cat="system">系统</button>',
+		'      <select class="tgd-log-select" id="tgd-log-level"><option value="all">全部级别</option><option value="warn">仅警告 / 错误</option><option value="error">仅错误</option></select>',
+		'    </div>',
 		'    <div class="tgd-logs" id="tgd-logs"><div class="tgd-log-empty">暂无日志</div></div>',
 		'  </div>',
 		'</div>'
@@ -480,6 +517,8 @@ function settingsModalHtml() {
 		'    <div class="tgd-modal-head"><h3>全局设置</h3><button class="tgd-modal-close" data-close="tgd-settings-modal">×</button></div>',
 		'    <div class="tgd-modal-body">',
 		'      <div class="tgd-field"><label>默认签到时间（每天）</label><input class="tgd-input tgd-time" type="time" id="tgd-cfg-schedule"></div>',
+		'      <div class="tgd-field"><label>失败后自动补签重试次数（0-20，默认 5）</label><input class="tgd-input" type="number" min="0" max="20" id="tgd-cfg-max-retries"></div>',
+		'      <div class="tgd-hint">失败后按 5/10/20/30/60 分钟指数退避补签；断网或时钟未校准时只等待不消耗次数，部分成功也会补做未完成项。</div>',
 		'      <div class="tgd-switch-row"><span class="tgd-txt">金币任务</span><label class="tgd-switch"><input type="checkbox" id="tgd-cfg-coin"><span class="tgd-slider"></span></label></div>',
 		'      <div class="tgd-switch-row"><span class="tgd-txt">云异环时长</span><label class="tgd-switch"><input type="checkbox" id="tgd-cfg-cloud"><span class="tgd-slider"></span></label></div>',
 		'      <div class="tgd-field"><label>分享平台</label><input class="tgd-input" id="tgd-cfg-share" placeholder="qq / wechat / weibo"></div>',
@@ -519,7 +558,19 @@ function renderNoAuth(detail) {
 function bindMainEvents() {
 	document.getElementById('tgd-settings').addEventListener('click', openSettings);
 	document.getElementById('tgd-add').addEventListener('click', function () { openAddModal('password'); });
-	document.getElementById('tgd-refresh-logs').addEventListener('click', loadLogs);
+	document.getElementById('tgd-refresh-logs').addEventListener('click', function () { loadLogs(true); });
+	document.querySelectorAll('#tgd-log-cats .tgd-cat-btn').forEach(function (b) {
+		b.addEventListener('click', function () {
+			document.querySelectorAll('#tgd-log-cats .tgd-cat-btn').forEach(function (x) { x.classList.remove('tgd-active'); });
+			b.classList.add('tgd-active');
+			currentLogCategory = b.getAttribute('data-cat') || 'all';
+			renderLogs();
+		});
+	});
+	document.getElementById('tgd-log-level').addEventListener('change', function (e) {
+		currentLogLevel = e.target.value || 'all';
+		renderLogs();
+	});
 
 	document.querySelectorAll('[data-close]').forEach(function (b) {
 		b.addEventListener('click', function () { closeModal(b.getAttribute('data-close')); });
@@ -552,6 +603,12 @@ var pollTimer = null;
 var allAccounts = [];
 var allLogsRaw = [];
 var currentLogFilter = 'all';
+var currentLogCategory = 'all';
+var currentLogLevel = 'all';
+var lastLogSignature = '';
+var latestRunStatus = null;
+var wasRunning = false;
+var LOG_CAT_LABELS = { scheduler: '定时调度', signin: '签到执行', task: '任务明细', session: '会话鉴权', network: '网络状态', system: '系统' };
 
 function sendCode() {
 	var phone = document.getElementById('tgd-phone').value.trim();
@@ -620,6 +677,15 @@ function renderAccounts(list) {
 		var badge = a.signed_today
 			? '<span class="tgd-badge tgd-ok"><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"><polyline points="20 6 9 17 4 12"/></svg>今日已签</span>'
 			: '<span class="tgd-badge tgd-wait"><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>待签到</span>';
+		var prog = latestRunStatus && latestRunStatus.progress && latestRunStatus.progress[a.id];
+		if (!a.signed_today && prog && prog.attempts > 0) {
+			if (prog.attempts >= prog.max_attempts) {
+				badge = '<span class="tgd-badge tgd-stop" title="今日已达最大尝试次数，可修改时间或手动签到">重试用尽</span>';
+			} else {
+				var mins = Math.max(1, Math.ceil((prog.next_retry_unix * 1000 - Date.now()) / 60000));
+				badge = '<span class="tgd-badge tgd-retry" title="第 ' + prog.attempts + '/' + prog.max_attempts + ' 次未完成，' + mins + ' 分钟后自动重试">待重试 ' + mins + 'm</span>';
+			}
+		}
 		return '<div class="tgd-card" data-id="' + TGD.esc(a.id) + '">' +
 			'<div class="tgd-card-top">' +
 			'<div class="tgd-avatar"><img src="' + AVATAR_DATA_URI + '" alt="avatar"></div>' +
@@ -652,12 +718,15 @@ function renderAccounts(list) {
 		btn.addEventListener('click', function () {
 			var id = btn.getAttribute('data-signin');
 			btn.disabled = true;
-			TGD.api('/api/accounts/' + id + '/signin', 'POST', { force: true }).then(function () {
-				TGD.toast('签到完成', 'tgd-ok');
-			}).catch(function (e) { TGD.toast(e.message, 'tgd-err'); }).finally(function () {
-				btn.disabled = false;
+			btn.textContent = '签到执行中…';
+			TGD.api('/api/accounts/' + id + '/signin', 'POST', { force: true, background: true }).then(function (res) {
+				TGD.toast(res && res.started === false ? '已有签到任务运行中，等待本轮结束…' : '签到任务已提交后台执行', 'tgd-ok');
+				return waitForSigninDone(id);
+			}).catch(function (e) {
+				TGD.toast('签到触发失败：' + e.message, 'tgd-err');
+			}).finally(function () {
 				loadAccounts();
-				loadLogs();
+				loadLogs(true);
 			});
 		});
 	});
@@ -673,45 +742,122 @@ function renderAccounts(list) {
 	});
 }
 
-function loadLogs() {
-	TGD.api('/api/logs?limit=200', 'GET').then(function (data) {
+function waitForSigninDone(id) {
+	var startSeen = false;
+	var t0 = Date.now();
+	function poll() {
+		return new Promise(function (resolve) { setTimeout(resolve, 1500); }).then(function () {
+			return TGD.api('/api/status', 'GET');
+		}).then(function (st) {
+			latestRunStatus = st;
+			if (st.running) startSeen = true;
+			if (!st.running && (startSeen || Date.now() - t0 > 3000)) {
+				var arr = (st.last_result && st.last_result.accounts) || [];
+				var found = null;
+				for (var i = 0; i < arr.length; i++) {
+					if (arr[i].id === id) { found = arr[i]; break; }
+				}
+				if (!found) {
+					TGD.toast('本轮任务已结束，未包含该账号，请再次手动签到', 'tgd-err');
+				} else if (found.status === 'success') {
+					TGD.toast('签到成功', 'tgd-ok');
+				} else if (found.status === 'skipped') {
+					TGD.toast('今日已签到（幂等跳过）', 'tgd-ok');
+				} else if (found.status === 'partial') {
+					TGD.toast('部分项目未完成，已安排稍后自动补签，详见运行日志', 'tgd-err');
+				} else {
+					TGD.toast('签到失败：' + (found.error || '详见运行日志'), 'tgd-err');
+				}
+				return null;
+			}
+			if (Date.now() - t0 > 300000) {
+				TGD.toast('后台签到仍在执行，可稍后在运行日志查看进度');
+				return null;
+			}
+			return poll();
+		});
+	}
+	return poll();
+}
+
+function loadLogs(force) {
+	if (loadLogs._inflight) return;
+	loadLogs._inflight = true;
+	TGD.api('/api/logs?limit=2000', 'GET').then(function (data) {
 		allLogsRaw = data.logs || [];
-		renderLogs();
-	}).catch(function (e) { console.error(e); });
+		var sig = String(data.latest_seq || 0) + ':' + String(data.buffered || 0) + ':' + allLogsRaw.length;
+		if (force || sig !== lastLogSignature) {
+			lastLogSignature = sig;
+			renderLogs();
+		}
+	}).catch(function (e) { console.error(e); }).finally(function () { loadLogs._inflight = false; });
+}
+
+function logCategoryOf(l) {
+	return LOG_CAT_LABELS[l.category] ? l.category : 'system';
 }
 
 function renderLogs() {
 	var box = document.getElementById('tgd-logs');
 	if (!box) return;
-	var logs = allLogsRaw;
-	if (currentLogFilter !== 'all') {
-		var acc = null;
-		for (var i = 0; i < allAccounts.length; i++) {
-			if (allAccounts[i].id === currentLogFilter) { acc = allAccounts[i]; break; }
+	var logs = allLogsRaw.filter(function (l) {
+		if (currentLogFilter !== 'all') {
+			if (l.account_id) {
+				if (l.account_id !== currentLogFilter) return false;
+			} else {
+				var ok = false;
+				for (var i = 0; i < allAccounts.length; i++) {
+					var a = allAccounts[i];
+					if (a.id === currentLogFilter && ((l.message || '').indexOf(a.name) !== -1 || (l.message || '').indexOf(a.id) !== -1)) ok = true;
+				}
+				if (!ok) return false;
+			}
 		}
-		if (acc) {
-			var keywords = [acc.name, acc.id, acc.uid].filter(function (k) { return k; });
-			logs = logs.filter(function (l) {
-				var msg = l.message || '';
-				return keywords.some(function (k) { return msg.indexOf(k) !== -1; });
-			});
-		}
-	}
+		if (currentLogCategory !== 'all' && logCategoryOf(l) !== currentLogCategory) return false;
+		if (currentLogLevel === 'warn' && (l.level || 'info') === 'info') return false;
+		if (currentLogLevel === 'error' && l.level !== 'error') return false;
+		return true;
+	});
+
+	// 只有用户停留在底部附近时才自动跟随滚动；翻阅历史时不打断阅读位置。
+	var stickBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 90;
+	var prevTop = box.scrollTop;
+
 	if (!logs.length) {
-		box.innerHTML = '<div class="tgd-log-empty">' + (currentLogFilter === 'all' ? '暂无日志' : '该账号暂无日志') + '</div>';
-		return;
+		box.innerHTML = '<div class="tgd-log-empty">' + (allLogsRaw.length ? '当前筛选条件下暂无日志' : '暂无日志（后台产生日志后会自动保留在内存环形缓存中）') + '</div>';
+	} else {
+		box.innerHTML = logs.map(function (l) {
+			var level = (l.level === 'error' || l.level === 'warn') ? l.level : 'info';
+			var lvText = level === 'error' ? 'ERR' : (level === 'warn' ? 'WARN' : 'INFO');
+			var cat = logCategoryOf(l);
+			var catLabel = LOG_CAT_LABELS[cat];
+			var fullTs = l.ts || '';
+			var shortTs = fullTs.length >= 19 ? fullTs.slice(11, 19) : fullTs;
+			var accHtml = l.account_name
+				? '<span class="tgd-acc-tag" title="' + TGD.esc(l.account_name) + '">' + TGD.esc(l.account_name) + '</span>'
+				: '<span class="tgd-acc-tag tgd-sys">系统</span>';
+			return '<div class="tgd-log-line tgd-' + level + '" title="' + TGD.esc(fullTs + ' 序号 #' + (l.seq || '') + ' · ' + catLabel) + '">' +
+				'<span class="tgd-ts">' + TGD.esc(shortTs) + '</span>' +
+				'<span class="tgd-lv">' + lvText + '</span>' +
+				'<span class="tgd-cat tgd-cat-' + TGD.esc(cat) + '">' + TGD.esc(catLabel) + '</span>' +
+				accHtml +
+				'<span class="tgd-msg">' + TGD.esc(l.message || '') + '</span></div>';
+		}).join('');
 	}
-	box.innerHTML = logs.map(function (l) {
-		var lv = (l.level || 'info').toUpperCase().padEnd(5, ' ');
-		return '<div class="tgd-log-line tgd-' + TGD.esc(l.level || 'info') + '"><span class="tgd-ts">' + TGD.esc(l.ts) + '</span><span class="tgd-lv">' + TGD.esc(lv) + '</span>' + TGD.esc(l.message) + '</div>';
-	}).join('');
-	box.scrollTop = box.scrollHeight;
+	if (stickBottom) box.scrollTop = box.scrollHeight;
+	else box.scrollTop = prevTop;
+
+	var countEl = document.getElementById('tgd-log-count');
+	if (countEl) countEl.textContent = '显示 ' + logs.length + ' / 缓存 ' + allLogsRaw.length + ' 条';
 }
 
 function buildLogTabs(accounts) {
 	var wrap = document.getElementById('tgd-log-tabs');
 	if (!wrap) return;
-	var html = '<button class="tgd-log-tab' + (currentLogFilter === 'all' ? ' tgd-active' : '') + '" data-filter="all">全部</button>';
+	if (currentLogFilter !== 'all' && !accounts.some(function (a) { return a.id === currentLogFilter; })) {
+		currentLogFilter = 'all';
+	}
+	var html = '<button class="tgd-log-tab' + (currentLogFilter === 'all' ? ' tgd-active' : '') + '" data-filter="all">全部账号</button>';
 	accounts.forEach(function (a) {
 		html += '<button class="tgd-log-tab' + (currentLogFilter === a.id ? ' tgd-active' : '') + '" data-filter="' + TGD.esc(a.id) + '">' + TGD.esc(a.role_name || a.name) + '</button>';
 	});
@@ -726,9 +872,22 @@ function buildLogTabs(accounts) {
 	});
 }
 
+function pollRunStatus() {
+	TGD.api('/api/status', 'GET').then(function (st) {
+		latestRunStatus = st;
+		var running = !!st.running;
+		if (wasRunning && !running) {
+			loadAccounts();
+			loadLogs(true);
+		}
+		wasRunning = running;
+	}).catch(function () {});
+}
+
 function openSettings() {
 	TGD.api('/api/config', 'GET').then(function (cfg) {
 		document.getElementById('tgd-cfg-schedule').value = cfg.default_schedule;
+		document.getElementById('tgd-cfg-max-retries').value = (cfg.max_retries != null ? cfg.max_retries : 5);
 		document.getElementById('tgd-cfg-coin').checked = !!cfg.coin_tasks;
 		document.getElementById('tgd-cfg-cloud').checked = !!cfg.cloud_duration;
 		document.getElementById('tgd-cfg-share').value = cfg.share_platform || 'qq';
@@ -739,7 +898,13 @@ function openSettings() {
 }
 
 function saveConfig() {
+	var maxRetries = parseInt(document.getElementById('tgd-cfg-max-retries').value, 10);
+	if (isNaN(maxRetries) || maxRetries < 0 || maxRetries > 20) {
+		TGD.toast('重试次数应为 0-20 的整数', 'tgd-err');
+		return;
+	}
 	TGD.api('/api/config', 'POST', {
+		max_retries: maxRetries,
 		default_schedule: document.getElementById('tgd-cfg-schedule').value,
 		coin_tasks: document.getElementById('tgd-cfg-coin').checked,
 		cloud_duration: document.getElementById('tgd-cfg-cloud').checked,
@@ -761,8 +926,10 @@ function saveCrypto() {
 
 function startPoll() {
 	if (pollTimer) { clearInterval(pollTimer); }
+	pollRunStatus();
 	pollTimer = setInterval(function () {
-		loadLogs();
+		loadLogs(false);
+		pollRunStatus();
 	}, 3000);
 }
 

@@ -4,7 +4,7 @@
 		"read": {
 			"ubus": {
 				"service": [ "list" ],
-				"luci.taygedo": [ "meta", "config_get", "accounts_list", "logs" ]
+				"luci.taygedo": [ "meta", "config_get", "accounts_list", "logs", "status" ]
 			},
 			"uci": [ "taygedo" ],
 			"file": {

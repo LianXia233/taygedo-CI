@@ -1333,6 +1333,19 @@ pub async fn set_schedule(state: &AppState, id: &str, time: Option<&str>) -> Res
     state.store.save_config(&config)?;
     drop(config);
     crate::scheduler::reset_progress_for_change(state, Some(id));
+    let desc = match time {
+        Some(t) => format!("签到时间已调整为 {t}"),
+        None => "已恢复使用全局默认签到时间".to_string(),
+    };
+    if let Some(acc) = state.accounts.read().await.iter().find(|a| a.id == id) {
+        state.push_account_log(
+            "info",
+            "scheduler",
+            id,
+            &acc.name.clone(),
+            format!("{desc}，已重置今日重试进度并立即唤醒调度器重排"),
+        );
+    }
     Ok(())
 }
 

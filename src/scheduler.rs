@@ -250,6 +250,14 @@ fn prune_and_upsert_before_run(
 
 pub fn spawn(state: Arc<AppState>) {
     tokio::spawn(async move {
+        state.push_log_category(
+            "info",
+            "scheduler",
+            format!(
+                "定时调度器已启动：以今日已签状态幂等判断，时钟/网络未就绪不消耗重试次数（心跳 {}s，修改配置即时唤醒）",
+                TICK_INTERVAL.as_secs()
+            ),
+        );
         let mut interval = tokio::time::interval(TICK_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -279,7 +287,7 @@ pub fn spawn(state: Arc<AppState>) {
             let today = crate::time::shanghai_date();
             let now_ts = now_unix();
 
-            let (accounts_info, config, valid_ids) = {
+            let (accounts_info, name_map, config, valid_ids) = {
                 let accounts = state.accounts.read().await;
                 let st_map = state.state.read().await;
                 let config = state.config.read().await;
@@ -290,8 +298,12 @@ pub fn spawn(state: Arc<AppState>) {
                         (a.id.clone(), signed)
                     })
                     .collect();
+                let names: HashMap<String, String> = accounts
+                    .iter()
+                    .map(|a| (a.id.clone(), a.name.clone()))
+                    .collect();
                 let ids: HashSet<String> = accounts.iter().map(|a| a.id.clone()).collect();
-                (info, config.clone(), ids)
+                (info, names, config.clone(), ids)
             };
 
             let plan = {
@@ -342,9 +354,13 @@ pub fn spawn(state: Arc<AppState>) {
                 }
             }
             for (id, attempts) in exhausted_ids {
-                state.push_log_category("warn", "scheduler", format!(
-                        "账号 {id} 今日定时签到已达最大尝试次数 {attempts}，暂停自动重试；可修改签到时间重新触发或手动签到"
-                    ),
+                let name = name_map.get(&id).map(String::as_str).unwrap_or("未知账号");
+                state.push_account_log(
+                    "warn",
+                    "scheduler",
+                    &id,
+                    name,
+                    format!("今日定时签到已达最大尝试次数 {attempts}，暂停自动重试；可修改签到时间重新触发或手动签到"),
                 );
             }
 
@@ -422,9 +438,12 @@ pub fn spawn(state: Arc<AppState>) {
             }
 
             for (name, id, err, remaining) in retry_logs {
-                state.push_log_category("warn", "scheduler", format!(
-                        "账号 {name}（{id}）本次定时签到未完成（{err}），已按指数退避安排自动重试（剩余 {remaining} 次）"
-                    ),
+                state.push_account_log(
+                    "warn",
+                    "scheduler",
+                    &id,
+                    &name,
+                    format!("本次定时签到未完成（{err}），已按指数退避安排自动重试（剩余 {remaining} 次）"),
                 );
             }
         }

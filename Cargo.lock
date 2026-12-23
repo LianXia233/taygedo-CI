@@ -1491,7 +1491,7 @@ dependencies = [
 
 [[package]]
 name = "taygedo-rs"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "aes",
  "aes-gcm",
